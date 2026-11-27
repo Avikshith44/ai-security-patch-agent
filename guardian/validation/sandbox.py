@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -46,7 +47,15 @@ class SandboxRunner:
 
     def __init__(self, docker_image: Optional[str] = None):
         self.docker_image = docker_image or config.docker_image
-        self.docker_available = shutil.which("docker") is not None
+        use_docker = os.getenv("GUARDIAN_USE_DOCKER", "false").lower() in ("true", "1")
+        self.docker_available = False
+        if use_docker and shutil.which("docker"):
+            try:
+                res = subprocess.run(["docker", "info"], capture_output=True, timeout=5)
+                if res.returncode == 0:
+                    self.docker_available = True
+            except Exception:
+                self.docker_available = False
 
     def validate_patch(
         self,
@@ -180,9 +189,9 @@ class SandboxRunner:
         # Check if python test file exists
         test_files = list(workspace.glob("**/test_*.py"))
         if test_files:
-            cmd = ["python3", "-m", "pytest", str(test_files[0].relative_to(workspace))]
+            cmd = [sys.executable, "-m", "pytest", str(test_files[0].relative_to(workspace))]
         else:
-            cmd = ["python3", "-c", "print('No unit tests configured, syntax validation passed.')"]
+            cmd = [sys.executable, "-c", "print('No unit tests configured, syntax validation passed.')"]
 
         start_t = time.time()
         try:
