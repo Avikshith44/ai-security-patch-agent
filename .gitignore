@@ -1,0 +1,28 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environment
+.venv/
+env/
+venv/
+ENV/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Guardian local runtime databases and artifacts
+guardian.db*
+backups/
+/tmp/guardian_work/
+*.log
+flask_report.html
+
+# macOS & Editor metadata
+.DS_Store
+.idea/
+.vscode/

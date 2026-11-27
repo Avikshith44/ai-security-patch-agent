@@ -87,14 +87,24 @@ class GateRunRequest(BaseModel):
 @app.post("/api/repositories", response_model=RepositoryInfo)
 def add_repository(req: AddRepoRequest):
     try:
-        if req.source_type.upper() == "LOCAL":
+        source_type = req.source_type.upper()
+        if source_type in ("AUTO", ""):
+            trimmed = req.path_or_url.strip()
+            if trimmed.startswith("http://") or trimmed.startswith("https://") or "github.com" in trimmed:
+                source_type = "GITHUB"
+            elif trimmed.endswith(".zip"):
+                source_type = "ZIP"
+            else:
+                source_type = "LOCAL"
+
+        if source_type == "LOCAL":
             repo_info = ingestor.ingest_local(req.path_or_url, base_sha=req.base_sha)
-        elif req.source_type.upper() == "GITHUB":
+        elif source_type == "GITHUB":
             repo_info = ingestor.ingest_github(req.path_or_url, base_sha=req.base_sha, branch=req.branch)
-        elif req.source_type.upper() == "ZIP":
+        elif source_type == "ZIP":
             repo_info = ingestor.ingest_zip(req.path_or_url, base_sha=req.base_sha)
         else:
-            raise HTTPException(status_code=400, detail="Invalid source_type. Use LOCAL, GITHUB, or ZIP.")
+            raise HTTPException(status_code=400, detail="Invalid source_type. Use AUTO, LOCAL, GITHUB, or ZIP.")
 
         repositories[repo_info.repo_id] = repo_info
         store.save_repository(repo_info)
@@ -110,6 +120,10 @@ def add_repository(req: AddRepoRequest):
 
 @app.get("/api/repositories", response_model=List[RepositoryInfo])
 def list_repositories():
+    persisted = store.list_repositories()
+    for r in persisted:
+        if r.repo_id not in repositories:
+            repositories[r.repo_id] = r
     return list(repositories.values())
 
 
@@ -315,6 +329,8 @@ def serve_dashboard():
       const [agentResult, setAgentResult] = useState(null);
       const [audit, setAudit] = useState([]);
       const [loading, setLoading] = useState(false);
+      const [statusMessage, setStatusMessage] = useState('');
+      const [sourceType, setSourceType] = useState('AUTO');
       const [inputPath, setInputPath] = useState('');
       const [filterSev, setFilterSev] = useState('ALL');
 
@@ -340,21 +356,32 @@ def serve_dashboard():
       }, []);
 
       const handleAddRepo = async () => {
-        if (!inputPath) return;
+        const trimmed = inputPath.trim();
+        if (!trimmed) {
+          alert('Please enter a repository URL or local path.');
+          return;
+        }
         setLoading(true);
+        setStatusMessage('Ingesting repository (cloning if remote GitHub repository)...');
         try {
           const res = await fetch('/api/repositories', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ source_type: 'LOCAL', path_or_url: inputPath })
+            body: JSON.stringify({ source_type: sourceType, path_or_url: trimmed })
           });
-          await refreshRepos();
-          await refreshAudit();
-          setInputPath('');
+          const data = await res.json();
+          if (!res.ok) {
+            alert('Failed to add repository: ' + (data.detail || JSON.stringify(data)));
+          } else {
+            await refreshRepos();
+            await refreshAudit();
+            setInputPath('');
+          }
         } catch (e) {
           alert('Failed to add repository: ' + e);
         }
         setLoading(false);
+        setStatusMessage('');
       };
 
       const handleScan = async (repoId) => {
@@ -423,27 +450,44 @@ def serve_dashboard():
 
           {loading && (
             <div class="p-4 bg-indigo-950 border border-indigo-700 rounded mb-6 text-indigo-200 flex items-center gap-3">
-              <span class="animate-spin text-xl">⏳</span> Processing request safely...
+              <span class="animate-spin text-xl">⏳</span> {statusMessage || 'Processing request safely...'}
             </div>
           )}
 
           {tab === 'repositories' && (
             <div>
               <div class="bg-slate-800 p-6 rounded-lg mb-8 border border-slate-700">
-                <h2 class="text-xl font-semibold mb-4">Add Local or Remote Repository</h2>
-                <div class="flex gap-4">
+                <h2 class="text-xl font-semibold mb-2">Add Local or Remote Repository</h2>
+                <p class="text-sm text-slate-400 mb-4">Paste a GitHub repository URL (e.g. <code>https://github.com/we45/Vulnerable-Flask-App</code>), local directory path, or ZIP path.</p>
+                <div class="flex flex-col md:flex-row gap-3">
+                  <select
+                    value={sourceType}
+                    onChange={(e) => setSourceType(e.target.value)}
+                    class="bg-slate-900 border border-slate-700 rounded px-3 py-2 text-white focus:outline-none focus:border-indigo-500 text-sm"
+                  >
+                    <option value="AUTO">✨ Auto Detect</option>
+                    <option value="GITHUB">🌐 GitHub URL</option>
+                    <option value="LOCAL">📁 Local Folder</option>
+                    <option value="ZIP">📦 ZIP Archive</option>
+                  </select>
                   <input 
                     type="text" 
-                    placeholder="Enter local repository path (e.g. /path/to/project)" 
+                    placeholder={
+                      sourceType === 'GITHUB' ? "https://github.com/owner/repo" :
+                      sourceType === 'LOCAL' ? "/absolute/path/to/repo" :
+                      sourceType === 'ZIP' ? "/path/to/archive.zip" :
+                      "GitHub URL (e.g. https://github.com/we45/Vulnerable-Flask-App) or local path"
+                    } 
                     value={inputPath}
                     onChange={(e) => setInputPath(e.target.value)}
-                    class="flex-1 bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white focus:outline-none focus:border-indigo-500"
+                    class="flex-1 bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white focus:outline-none focus:border-indigo-500 font-mono text-sm"
                   />
                   <button 
                     onClick={handleAddRepo}
-                    class="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-6 py-2 rounded transition"
+                    disabled={loading}
+                    class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium px-6 py-2 rounded transition whitespace-nowrap"
                   >
-                    Add Repository
+                    {loading ? "Adding..." : "Add Repository"}
                   </button>
                 </div>
               </div>

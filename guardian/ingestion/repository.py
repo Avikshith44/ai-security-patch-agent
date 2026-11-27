@@ -48,7 +48,8 @@ class RepositoryIngestion:
         self, github_url: str, base_sha: Optional[str] = None, branch: Optional[str] = None
     ) -> RepositoryInfo:
         """Clones a GitHub repository safely into an isolated workspace."""
-        if not self._is_valid_github_url(github_url):
+        clean_url = github_url.strip().rstrip("/")
+        if not self._is_valid_github_url(clean_url):
             raise IngestionError(f"Invalid or untrusted GitHub URL: {github_url}")
 
         repo_id = f"gh-{uuid.uuid4().hex[:8]}"
@@ -58,7 +59,7 @@ class RepositoryIngestion:
         cmd = ["git", "clone", "--depth", "50"]
         if branch:
             cmd.extend(["--branch", branch])
-        cmd.extend([github_url, str(target_dir)])
+        cmd.extend([clean_url, str(target_dir)])
 
         # Run git clone safely without credentials leaking or code execution
         try:
@@ -77,7 +78,7 @@ class RepositoryIngestion:
             raise IngestionError(f"Git clone failed: {e.stderr.decode('utf-8', errors='ignore')}")
 
         head_sha, resolved_base = self._resolve_shas(target_dir, base_sha)
-        repo_name = github_url.rstrip("/").split("/")[-1].replace(".git", "")
+        repo_name = clean_url.rstrip("/").split("/")[-1].replace(".git", "")
 
         return RepositoryInfo(
             repo_id=repo_id,
@@ -195,5 +196,6 @@ class RepositoryIngestion:
 
     def _is_valid_github_url(self, url: str) -> bool:
         """Validates GitHub URL format."""
-        pattern = r"^(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\.git)?)$"
-        return bool(re.match(pattern, url.strip()))
+        clean = url.strip().rstrip("/")
+        pattern = r"^(https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?)$"
+        return bool(re.match(pattern, clean))
