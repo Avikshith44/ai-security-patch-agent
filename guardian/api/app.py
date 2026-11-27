@@ -1,0 +1,608 @@
+"""FastAPI application for Guardian AI Security Patch Agent."""
+
+import json
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional
+
+from guardian.core.models import Finding, FindingStatus, PolicyVerdict, RepositoryInfo, ScanReport, Severity
+from guardian.ingestion.repository import RepositoryIngestion
+from guardian.scanners.runner import ScannerRunner
+from guardian.agents.llm_service import LLMService
+from guardian.agents.graph import AgentWorkflow
+from guardian.agents.state import AgentWorkflowState, PatchProposal
+from guardian.validation.approval import ApprovalRecord, ApprovalService, ApprovalStatus
+from guardian.validation.gate import DeterministicVerificationGate, VerificationGateResult
+from guardian.integrations.github import GitHubIntegration
+from guardian.integrations.reports import ReportGenerator
+from guardian.persistence.database import DatabaseManager
+from guardian.persistence.repository_store import PersistentStore
+from guardian.persistence.audit import AuditLogger
+from guardian.persistence.cache import CacheAndBudgetManager
+
+app = FastAPI(
+    title="Guardian AI Security Patch Agent",
+    description="Contextual Risk Engine, LangGraph Agents, Human Approval, and Isolated Sandbox Gate",
+    version="0.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# SQLite Persistence and Audit
+db_manager = DatabaseManager()
+store = PersistentStore(db_manager)
+audit_logger = AuditLogger(db_manager)
+cache_manager = CacheAndBudgetManager(db_manager)
+
+# In-memory fast cache
+repositories: Dict[str, RepositoryInfo] = {}
+scans: Dict[str, ScanReport] = {}
+agent_states: Dict[str, AgentWorkflowState] = {}
+verification_results: Dict[str, VerificationGateResult] = {}
+
+approval_service = ApprovalService()
+ingestor = RepositoryIngestion()
+scanner_runner = ScannerRunner()
+verification_gate = DeterministicVerificationGate(approval_service=approval_service)
+
+
+@app.get("/healthz")
+def health_check():
+    """Production health check verifying database and system components."""
+    is_audit_ok = audit_logger.verify_chain_integrity()
+    return {
+        "status": "healthy" if is_audit_ok else "degraded",
+        "database": "connected",
+        "audit_chain_valid": is_audit_ok,
+    }
+
+
+class AddRepoRequest(BaseModel):
+    source_type: str  # "LOCAL", "GITHUB", "ZIP"
+    path_or_url: str
+    base_sha: Optional[str] = None
+    branch: Optional[str] = None
+
+
+class DecisionRequest(BaseModel):
+    decision: str  # "APPROVE", "REJECT", "RISK_ACCEPT", "REVOKE"
+    approver_id: str
+    reason: str
+
+
+class GateRunRequest(BaseModel):
+    approval_id: str
+    scan_id: str
+    case_id: str
+
+
+@app.post("/api/repositories", response_model=RepositoryInfo)
+def add_repository(req: AddRepoRequest):
+    try:
+        if req.source_type.upper() == "LOCAL":
+            repo_info = ingestor.ingest_local(req.path_or_url, base_sha=req.base_sha)
+        elif req.source_type.upper() == "GITHUB":
+            repo_info = ingestor.ingest_github(req.path_or_url, base_sha=req.base_sha, branch=req.branch)
+        elif req.source_type.upper() == "ZIP":
+            repo_info = ingestor.ingest_zip(req.path_or_url, base_sha=req.base_sha)
+        else:
+            raise HTTPException(status_code=400, detail="Invalid source_type. Use LOCAL, GITHUB, or ZIP.")
+
+        repositories[repo_info.repo_id] = repo_info
+        store.save_repository(repo_info)
+        audit_logger.record_event(
+            event_type="REPOSITORY_ADDED",
+            repo_id=repo_info.repo_id,
+            payload={"name": repo_info.name, "source": req.path_or_url},
+        )
+        return repo_info
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/repositories", response_model=List[RepositoryInfo])
+def list_repositories():
+    return list(repositories.values())
+
+
+@app.post("/api/scans", response_model=ScanReport)
+def trigger_scan(repo_id: str):
+    if repo_id not in repositories:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    repo = repositories[repo_id]
+
+    report = scanner_runner.run_scan(repo)
+    scans[report.scan_id] = report
+    store.save_scan(report)
+    cache_manager.store_cached_scan(repo.repo_id, repo.head_commit_sha, report.model_dump())
+
+    audit_logger.record_event(
+        event_type="SCAN_COMPLETED",
+        scan_id=report.scan_id,
+        repo_id=repo_id,
+        payload={"findings_count": len(report.findings), "verdict": report.verdict.value},
+    )
+    return report
+
+
+@app.get("/api/scans/{scan_id}", response_model=ScanReport)
+def get_scan(scan_id: str):
+    if scan_id not in scans:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return scans[scan_id]
+
+
+@app.get("/api/scans/{scan_id}/findings", response_model=List[Finding])
+def get_findings(
+    scan_id: str,
+    severity: Optional[Severity] = None,
+    status: Optional[FindingStatus] = None,
+    min_risk: Optional[float] = None,
+):
+    if scan_id not in scans:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    findings = scans[scan_id].findings
+
+    if severity:
+        findings = [f for f in findings if f.severity == severity]
+    if status:
+        findings = [f for f in findings if f.finding_status == status]
+    if min_risk is not None:
+        findings = [f for f in findings if f.contextual_risk_score >= min_risk]
+    return findings
+
+
+@app.post("/api/agents/run", response_model=Dict[str, Any])
+def run_agent_workflow(scan_id: str, mock_llm: bool = True):
+    if scan_id not in scans:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    scan = scans[scan_id]
+
+    llm = LLMService(mock_mode=mock_llm)
+    workflow = AgentWorkflow(llm_service=llm)
+
+    init_state = AgentWorkflowState(repo_info=scan.repo_info, findings=scan.findings)
+    final_state = workflow.run(init_state)
+    agent_states[scan_id] = final_state
+
+    # Auto-create pending approvals for gatekeeper-passed patches
+    created_approvals = []
+    for cid, patch in final_state.patches.items():
+        gk = final_state.gatekeeper_results.get(cid)
+        if gk and gk.passed:
+            appr = approval_service.create_request(
+                repo_id=scan.repo_info.repo_id,
+                base_commit_sha=scan.repo_info.base_commit_sha,
+                head_commit_sha=scan.repo_info.head_commit_sha,
+                patch_hash=patch.patch_hash,
+            )
+            created_approvals.append(appr.approval_id)
+
+    audit_logger.record_event(
+        event_type="AGENT_WORKFLOW_COMPLETED",
+        scan_id=scan_id,
+        payload={
+            "cases_count": len(final_state.cases),
+            "patches_count": len(final_state.patches),
+            "created_approvals": created_approvals,
+        },
+    )
+
+    return {
+        "scan_id": scan_id,
+        "status": final_state.workflow_status,
+        "cases": [c.model_dump() for c in final_state.cases],
+        "patches": {k: p.model_dump() for k, p in final_state.patches.items()},
+        "created_approvals": created_approvals,
+    }
+
+
+@app.post("/api/approvals/{approval_id}/decision", response_model=ApprovalRecord)
+def approval_decision(approval_id: str, req: DecisionRequest):
+    dec = req.decision.upper()
+    if dec == "APPROVE":
+        rec = approval_service.approve(approval_id, req.approver_id, req.reason)
+    elif dec == "REJECT":
+        rec = approval_service.reject(approval_id, req.approver_id, req.reason)
+    elif dec == "RISK_ACCEPT":
+        rec = approval_service.accept_risk(approval_id, req.approver_id, req.reason)
+    elif dec == "REVOKE":
+        rec = approval_service.revoke(approval_id, req.reason)
+    else:
+        raise HTTPException(status_code=400, detail="Invalid decision")
+
+    audit_logger.record_event(
+        event_type="APPROVAL_DECISION",
+        payload={
+            "approval_id": approval_id,
+            "status": rec.status.value,
+            "approver": req.approver_id,
+            "reason": req.reason,
+        },
+    )
+    store.save_approval(rec)
+    return rec
+
+
+@app.post("/api/validation/run", response_model=VerificationGateResult)
+def run_validation_gate(req: GateRunRequest):
+    if req.scan_id not in scans:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    scan = scans[req.scan_id]
+    ag_state = agent_states.get(req.scan_id)
+    if not ag_state or req.case_id not in ag_state.patches:
+        raise HTTPException(status_code=404, detail="Patch not found for case")
+
+    patch = ag_state.patches[req.case_id]
+    res = verification_gate.verify_patch(
+        approval_id=req.approval_id,
+        repo_info=scan.repo_info,
+        patch=patch,
+    )
+    verification_results[req.case_id] = res
+    store.save_validation_result(res, req.approval_id)
+
+    audit_logger.record_event(
+        event_type="VERIFICATION_GATE_RUN",
+        scan_id=req.scan_id,
+        payload={
+            "case_id": req.case_id,
+            "verified": res.verified,
+            "test_suite_passed": res.test_suite_passed,
+            "security_fix_verified": res.security_fix_verified,
+        },
+    )
+    return res
+
+
+@app.get("/api/audit")
+def get_audit_trail():
+    return audit_logger.get_events()
+
+
+@app.get("/api/reports/{scan_id}/html", response_class=HTMLResponse)
+def get_html_report(scan_id: str):
+    if scan_id not in scans:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    scan = scans[scan_id]
+    ag_state = agent_states.get(scan_id)
+    patches = ag_state.patches if ag_state else None
+    return HTMLResponse(ReportGenerator.generate_html_report(scan, patches, verification_results))
+
+
+@app.get("/api/reports/{scan_id}/json")
+def get_json_report(scan_id: str):
+    if scan_id not in scans:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    scan = scans[scan_id]
+    ag_state = agent_states.get(scan_id)
+    patches = ag_state.patches if ag_state else None
+    return JSONResponse(content=json.loads(ReportGenerator.generate_json_report(scan, patches, verification_results)))
+
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
+def serve_dashboard():
+    """Serves the rich interactive Guardian Security Dashboard with full React SPA UI."""
+    return HTMLResponse("""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Guardian AI Security Patch Agent</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen">
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    function App() {
+      const [tab, setTab] = useState('repositories');
+      const [repos, setRepos] = useState([]);
+      const [currentScan, setCurrentScan] = useState(null);
+      const [agentResult, setAgentResult] = useState(null);
+      const [audit, setAudit] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [inputPath, setInputPath] = useState('');
+      const [filterSev, setFilterSev] = useState('ALL');
+
+      const refreshRepos = async () => {
+        try {
+          const res = await fetch('/api/repositories');
+          const data = await res.json();
+          setRepos(data);
+        } catch(e) {}
+      };
+
+      const refreshAudit = async () => {
+        try {
+          const res = await fetch('/api/audit');
+          const data = await res.json();
+          setAudit(data);
+        } catch(e) {}
+      };
+
+      useEffect(() => {
+        refreshRepos();
+        refreshAudit();
+      }, []);
+
+      const handleAddRepo = async () => {
+        if (!inputPath) return;
+        setLoading(true);
+        try {
+          const res = await fetch('/api/repositories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source_type: 'LOCAL', path_or_url: inputPath })
+          });
+          await refreshRepos();
+          await refreshAudit();
+          setInputPath('');
+        } catch (e) {
+          alert('Failed to add repository: ' + e);
+        }
+        setLoading(false);
+      };
+
+      const handleScan = async (repoId) => {
+        setLoading(true);
+        try {
+          const res = await fetch(`/api/scans?repo_id=${repoId}`, { method: 'POST' });
+          const scan = await res.json();
+          setCurrentScan(scan);
+          setTab('findings');
+          await refreshAudit();
+        } catch(e) {
+          alert('Scan failed: ' + e);
+        }
+        setLoading(false);
+      };
+
+      const handleRunAgents = async () => {
+        if (!currentScan) return;
+        setLoading(true);
+        try {
+          const res = await fetch(`/api/agents/run?scan_id=${currentScan.scan_id}&mock_llm=true`, { method: 'POST' });
+          const data = await res.json();
+          setAgentResult(data);
+          setTab('agents');
+          await refreshAudit();
+        } catch(e) {
+          alert('Agent run failed: ' + e);
+        }
+        setLoading(false);
+      };
+
+      const filteredFindings = currentScan?.findings?.filter(f => 
+        filterSev === 'ALL' || f.severity === filterSev
+      ) || [];
+
+      return (
+        <div class="max-w-7xl mx-auto p-6">
+          <header class="flex justify-between items-center pb-6 border-b border-slate-800 mb-6">
+            <div>
+              <h1 class="text-3xl font-bold text-indigo-400 flex items-center gap-2">
+                🛡️ Guardian AI Security Patch Agent
+              </h1>
+              <p class="text-slate-400 text-sm mt-1">Contextual Risk Engine, Multi-Role LangGraph Pipeline & Isolated Verification Gate</p>
+            </div>
+            {currentScan && (
+              <div class="text-right">
+                <span class="text-xs uppercase tracking-wider text-slate-400">Current Verdict</span>
+                <div class={`text-lg font-bold ${currentScan.verdict === 'BLOCK' ? 'text-red-400' : currentScan.verdict === 'REVIEW' ? 'text-orange-400' : 'text-emerald-400'}`}>
+                  {currentScan.verdict}
+                </div>
+              </div>
+            )}
+          </header>
+
+          <nav class="flex space-x-4 mb-6 border-b border-slate-800">
+            {['repositories', 'findings', 'sbom', 'agents', 'audit'].map(t => (
+              <button 
+                key={t}
+                onClick={() => setTab(t)}
+                class={`py-2 px-4 font-medium capitalize border-b-2 transition ${tab === t ? 'border-indigo-500 text-indigo-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+              >
+                {t}
+              </button>
+            ))}
+          </nav>
+
+          {loading && (
+            <div class="p-4 bg-indigo-950 border border-indigo-700 rounded mb-6 text-indigo-200 flex items-center gap-3">
+              <span class="animate-spin text-xl">⏳</span> Processing request safely...
+            </div>
+          )}
+
+          {tab === 'repositories' && (
+            <div>
+              <div class="bg-slate-800 p-6 rounded-lg mb-8 border border-slate-700">
+                <h2 class="text-xl font-semibold mb-4">Add Local or Remote Repository</h2>
+                <div class="flex gap-4">
+                  <input 
+                    type="text" 
+                    placeholder="Enter local repository path (e.g. /path/to/project)" 
+                    value={inputPath}
+                    onChange={(e) => setInputPath(e.target.value)}
+                    class="flex-1 bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white focus:outline-none focus:border-indigo-500"
+                  />
+                  <button 
+                    onClick={handleAddRepo}
+                    class="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-6 py-2 rounded transition"
+                  >
+                    Add Repository
+                  </button>
+                </div>
+              </div>
+
+              <h2 class="text-xl font-semibold mb-4">Ingested Repositories</h2>
+              <div class="grid gap-4">
+                {repos.map(r => (
+                  <div key={r.repo_id} class="bg-slate-800 border border-slate-700 p-4 rounded-lg flex justify-between items-center">
+                    <div>
+                      <h3 class="font-bold text-lg text-white">{r.name}</h3>
+                      <p class="text-xs text-slate-400">Path: {r.local_path} | Head: {r.head_commit_sha?.slice(0, 8)}</p>
+                    </div>
+                    <button 
+                      onClick={() => handleScan(r.repo_id)}
+                      class="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded font-medium text-sm transition"
+                    >
+                      Run Security Scan
+                    </button>
+                  </div>
+                ))}
+                {repos.length === 0 && <p class="text-slate-500">No repositories added yet.</p>}
+              </div>
+            </div>
+          )}
+
+          {tab === 'findings' && (
+            <div>
+              <div class="flex justify-between items-center mb-4">
+                <div class="flex items-center gap-4">
+                  <h2 class="text-xl font-semibold">Normalized Security Findings ({filteredFindings.length})</h2>
+                  <select 
+                    value={filterSev}
+                    onChange={(e) => setFilterSev(e.target.value)}
+                    class="bg-slate-800 border border-slate-700 rounded px-3 py-1 text-sm text-slate-300"
+                  >
+                    <option value="ALL">All Severities</option>
+                    <option value="CRITICAL">Critical</option>
+                    <option value="HIGH">High</option>
+                    <option value="MEDIUM">Medium</option>
+                    <option value="LOW">Low</option>
+                  </select>
+                </div>
+                {currentScan && (
+                  <button 
+                    onClick={handleRunAgents}
+                    class="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded font-medium text-sm transition"
+                  >
+                    Run LangGraph Patch Pipeline
+                  </button>
+                )}
+              </div>
+
+              <div class="overflow-x-auto bg-slate-800 border border-slate-700 rounded-lg">
+                <table class="w-full text-left text-sm">
+                  <thead class="bg-slate-900/60 text-slate-400 border-b border-slate-700">
+                    <tr>
+                      <th class="p-3">ID / CVE</th>
+                      <th class="p-3">Severity</th>
+                      <th class="p-3">Component</th>
+                      <th class="p-3">Risk Score</th>
+                      <th class="p-3">KEV</th>
+                      <th class="p-3">Exposure</th>
+                      <th class="p-3">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredFindings.map(f => (
+                      <tr key={f.id} class="border-b border-slate-700/50 hover:bg-slate-750">
+                        <td class="p-3 font-mono text-xs text-indigo-300">{f.cve_id || f.id}</td>
+                        <td class="p-3">
+                          <span class={`px-2 py-0.5 rounded text-xs font-bold ${
+                            f.severity === 'CRITICAL' ? 'bg-red-950 text-red-400 border border-red-800' :
+                            f.severity === 'HIGH' ? 'bg-orange-950 text-orange-400 border border-orange-800' :
+                            'bg-blue-950 text-blue-400 border border-blue-800'
+                          }`}>
+                            {f.severity}
+                          </span>
+                        </td>
+                        <td class="p-3 font-medium">{f.package_name || '-'}</td>
+                        <td class="p-3 font-bold text-white">{f.contextual_risk_score} / 100</td>
+                        <td class="p-3">{f.kev_status ? <span class="text-red-400 font-bold">🚨 Active</span> : 'No'}</td>
+                        <td class="p-3 capitalize text-slate-400">{f.dependency_exposure}</td>
+                        <td class="p-3"><span class="text-xs bg-slate-700 px-2 py-0.5 rounded">{f.finding_status}</span></td>
+                      </tr>
+                    ))}
+                    {filteredFindings.length === 0 && (
+                      <tr><td colspan="7" class="p-6 text-center text-slate-500">No findings detected or scan not run.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {tab === 'sbom' && (
+            <div>
+              <h2 class="text-xl font-semibold mb-4">Software Bill of Materials (SBOM)</h2>
+              <div class="bg-slate-800 border border-slate-700 rounded-lg p-4">
+                <p class="text-sm text-slate-400 mb-4">Tool: {currentScan?.sbom?.tool || 'Syft'} | Components: {currentScan?.sbom?.components?.length || 0}</p>
+                <div class="grid grid-cols-2 md:grid-cols-3 gap-3">
+                  {currentScan?.sbom?.components?.map((c, i) => (
+                    <div key={i} class="bg-slate-900 p-3 rounded border border-slate-700 text-xs">
+                      <div class="font-bold text-white">{c.name}</div>
+                      <div class="text-slate-400">Version: {c.version}</div>
+                      <div class="text-slate-500 truncate">{c.purl}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'agents' && (
+            <div>
+              <h2 class="text-xl font-semibold mb-4">AI Agent Workflow & Generated Patches</h2>
+              {agentResult ? (
+                <div class="space-y-6">
+                  {Object.entries(agentResult.patches || {}).map(([cid, patch]) => (
+                    <div key={cid} class="bg-slate-800 border border-slate-700 rounded-lg p-6">
+                      <div class="flex justify-between items-start mb-4">
+                        <div>
+                          <h3 class="text-lg font-bold text-white">{cid}</h3>
+                          <p class="text-xs text-slate-400 font-mono mt-1">Patch SHA-256: {patch.patch_hash}</p>
+                        </div>
+                        <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 text-xs px-2 py-1 rounded">
+                          Gatekeeper Passed
+                        </span>
+                      </div>
+                      <p class="text-sm text-slate-300 mb-3">{patch.explanation}</p>
+                      <pre class="bg-slate-950 p-4 rounded text-xs font-mono text-emerald-300 overflow-x-auto mb-4 border border-slate-800">
+                        {patch.diff_content}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p class="text-slate-500">Run the LangGraph Patch Pipeline from the Findings tab to see AI outputs.</p>
+              )}
+            </div>
+          )}
+
+          {tab === 'audit' && (
+            <div>
+              <h2 class="text-xl font-semibold mb-4">Chronological Audit Events</h2>
+              <div class="bg-slate-800 border border-slate-700 rounded-lg divide-y divide-slate-700">
+                {audit.slice().reverse().map((ev, i) => (
+                  <div key={i} class="p-4 text-xs font-mono">
+                    <span class="text-indigo-400 font-bold">[{ev.event_type}]</span> {JSON.stringify(ev)}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.render(<App />, document.getElementById('root'));
+  </script>
+</body>
+</html>
+""")

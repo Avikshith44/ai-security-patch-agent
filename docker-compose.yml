@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  guardian:
+    build: .
+    container_name: guardian-patch-agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - GUARDIAN_DB_PATH=/data/guardian.db
+      - GUARDIAN_WORKDIR=/tmp/guardian_work
+      - GUARDIAN_BLOCK_THRESHOLD=70.0
+      - GUARDIAN_REVIEW_THRESHOLD=35.0
+    volumes:
+      - guardian_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  guardian_data:
