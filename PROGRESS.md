@@ -162,7 +162,8 @@ python3 scripts/backup_db.py --source guardian.db --dest backups
 
 ## 6. Test Results
 - **Total Tests**: 22 passed (0 failed).
-- **Execution Time**: ~6.5 seconds.
+- **Execution Time**: ~6.5 seconds locally.
+- **GitHub Actions CI**: Passing across matrix (Python 3.10, 3.11, 3.12).
 - **Coverage**:
   - `test_ingestion.py`: Ingestion, local/zip/github, Zip Slip defense.
   - `test_scanners.py`: SBOM generation, OSV scanning, zizmor checks, diff classification.
